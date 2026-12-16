@@ -33,6 +33,7 @@ SUPPORTED_LOCAL_FORMATS = [
     ".pdf", ".docx", ".txt", ".csv", ".json", 
     ".html", ".htm", ".md", ".xlsx", ".tsv",
     ".py", ".js", ".ts", ".sh", ".yaml", ".yml", ".xml",
+    ".ipynb", ".epub",
     ".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif",
     ".mp3", ".wav", ".m4a", ".ogg", ".webm", ".flac"
 ]
@@ -295,6 +296,154 @@ def _load_text_or_code(file_path: Path) -> List[Document]:
         content = f.read()
     return [Document(page_content=content, metadata={"source": str(file_path)})]
 
+
+def _load_ipynb(file_path: Path) -> List[Document]:
+    """Loads a Jupyter notebook (.ipynb), extracting markdown & code cells without base64 images."""
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            nb = json.load(f)
+    except Exception as e:
+        raise DocumentProcessingError(f"Invalid Jupyter notebook '{file_path.name}': {e}") from e
+
+    cells = nb.get("cells")
+    if not isinstance(cells, list):
+        raise DocumentProcessingError(f"Invalid Jupyter notebook '{file_path.name}': missing 'cells' list.")
+
+    parts: List[str] = []
+    for idx, cell in enumerate(cells):
+        if not isinstance(cell, dict):
+            continue
+        cell_type = cell.get("cell_type", "")
+        raw_src = cell.get("source", "")
+        src = "".join(raw_src) if isinstance(raw_src, list) else str(raw_src)
+        src = src.strip()
+        if not src:
+            continue
+
+        if cell_type == "markdown":
+            parts.append(src)
+        elif cell_type == "code":
+            block = f"```python\n{src}\n```"
+            text_outputs: List[str] = []
+            for out in cell.get("outputs") or []:
+                if not isinstance(out, dict):
+                    continue
+                if out.get("output_type") == "stream":
+                    t = out.get("text", "")
+                    s = "".join(t) if isinstance(t, list) else str(t)
+                    if s.strip():
+                        text_outputs.append(s.strip())
+                else:
+                    data = out.get("data") or {}
+                    # Explicitly skip image/png, image/jpeg, image/svg+xml, and base64 payloads.
+                    if isinstance(data, dict) and "text/plain" in data:
+                        t = data["text/plain"]
+                        s = "".join(t) if isinstance(t, list) else str(t)
+                        if s.strip() and "data:image/" not in s:
+                            text_outputs.append(s.strip())
+            if text_outputs:
+                block += "\nOutput:\n" + "\n".join(text_outputs[:3])
+            parts.append(block)
+
+    if not parts:
+        raise DocumentProcessingError(f"Notebook '{file_path.name}' contains no extractable markdown or code cells.")
+
+    return [
+        Document(
+            page_content="\n\n".join(parts),
+            metadata={"source": str(file_path), "cell_count": len(cells)},
+        )
+    ]
+
+
+def _load_epub(file_path: Path) -> List[Document]:
+    """Loads an EPUB ebook using optional ebooklib or stdlib zipfile + BeautifulSoup."""
+    import posixpath
+    import zipfile
+    import xml.etree.ElementTree as ET
+    from bs4 import BeautifulSoup
+
+    # 1. Try optional ebooklib if installed
+    try:
+        import ebooklib
+        from ebooklib import epub
+
+        book = epub.read_epub(str(file_path))
+        docs: List[Document] = []
+        for idx, item in enumerate(book.get_items_of_type(ebooklib.ITEM_DOCUMENT)):
+            soup = BeautifulSoup(item.get_content(), "html.parser")
+            for el in soup(["script", "style"]):
+                el.extract()
+            text = "\n".join(line.strip() for line in soup.get_text(separator="\n").splitlines() if line.strip())
+            if text:
+                docs.append(Document(page_content=text, metadata={"source": str(file_path), "chapter": idx + 1}))
+        if docs:
+            return docs
+    except ImportError:
+        pass
+    except Exception as e:
+        raise DocumentProcessingError(f"Failed to read EPUB '{file_path.name}': {e}") from e
+
+    # 2. Zero-dependency fallback: zipfile + container.xml + OPF spine + BeautifulSoup
+    if not zipfile.is_zipfile(file_path):
+        raise DocumentProcessingError(f"Invalid EPUB file '{file_path.name}': not a valid zip archive.")
+
+    try:
+        with zipfile.ZipFile(file_path, "r") as zf:
+            names = set(zf.namelist())
+            opf_path = ""
+            if "META-INF/container.xml" in names:
+                c_root = ET.fromstring(zf.read("META-INF/container.xml"))
+                for rf in c_root.iter():
+                    if rf.tag.endswith("rootfile") and rf.attrib.get("full-path"):
+                        opf_path = rf.attrib["full-path"]
+                        break
+
+            chapter_paths: List[str] = []
+            if opf_path and opf_path in names:
+                opf_dir = posixpath.dirname(opf_path)
+                opf_root = ET.fromstring(zf.read(opf_path))
+                manifest: Dict[str, str] = {}
+                for item in opf_root.iter():
+                    if item.tag.endswith("item") and item.attrib.get("id") and item.attrib.get("href"):
+                        href = item.attrib["href"]
+                        full = posixpath.normpath(posixpath.join(opf_dir, href)) if opf_dir else href
+                        manifest[item.attrib["id"]] = full
+                for itemref in opf_root.iter():
+                    if itemref.tag.endswith("itemref"):
+                        idref = itemref.attrib.get("idref", "")
+                        if idref in manifest and manifest[idref] in names:
+                            chapter_paths.append(manifest[idref])
+
+            if not chapter_paths:
+                chapter_paths = sorted(
+                    n for n in names if n.lower().endswith((".xhtml", ".html", ".htm"))
+                )
+
+            docs = []
+            for idx, ch_path in enumerate(chapter_paths):
+                raw_html = zf.read(ch_path).decode("utf-8", errors="ignore")
+                soup = BeautifulSoup(raw_html, "html.parser")
+                for el in soup(["script", "style", "nav"]):
+                    el.extract()
+                text = "\n".join(
+                    line.strip() for line in soup.get_text(separator="\n").splitlines() if line.strip()
+                )
+                if text:
+                    docs.append(
+                        Document(
+                            page_content=text,
+                            metadata={"source": str(file_path), "chapter": idx + 1, "chapter_path": ch_path},
+                        )
+                    )
+            if not docs:
+                raise DocumentProcessingError(f"EPUB '{file_path.name}' contains no readable text.")
+            return docs
+    except DocumentProcessingError:
+        raise
+    except Exception as e:
+        raise DocumentProcessingError(f"Failed to parse EPUB '{file_path.name}': {e}") from e
+
 def _load_image(file_path: Path, privacy_mode: bool = False) -> List[Document]:
     """Loads image and extracts structured multimodal visual knowledge with disk caching."""
     from app.rag.privacy_guard import is_air_gapped
@@ -380,6 +529,10 @@ def load_document(file_path: Union[str, Path], privacy_mode: bool = False) -> Li
             docs = _load_json(path_obj)
         elif ext in [".html", ".htm"]:
             docs = _load_html(path_obj)
+        elif ext == ".ipynb":
+            docs = _load_ipynb(path_obj)
+        elif ext == ".epub":
+            docs = _load_epub(path_obj)
         elif ext in [".txt", ".md", ".py", ".js", ".ts", ".sh", ".yaml", ".yml", ".xml"]:
             docs = _load_text_or_code(path_obj)
         elif ext in [".xlsx", ".xls"]:

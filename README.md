@@ -87,7 +87,7 @@ flowchart TB
         FAISS["FAISS Dense Index\n(all-MiniLM-L6-v2 CPU)"]
         BM25["BM25 + RRF (k=60)\n& Vectorless Entity Graph"]
         Web["MultiHopWebNavigator\nDuckDuckGo · ArXiv · PubMed · Wiki · GraphQL"]
-        Loaders["15+ Loaders + Pillow/Audio Validator\nPDF · DOCX · Code · Sheets · Images · Audio"]
+        Loaders["15+ Loaders + Pillow/Audio Validator\nPDF · DOCX · EPUB · IPYNB · Code · Sheets · Images · Audio"]
     end
     RAG --> FAISS & BM25 & Web & Loaders
 
@@ -188,7 +188,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Input["Upload / URL / Query Prefix\n(PDF, DOCX, Code, Sheets, Image, Audio, arxiv:, wiki:, pubmed:, http://)"] --> Val["1. Format & Integrity Validation\nExtension check · 20MB cap · Pillow <=16MP · Audio magic bytes"]
+    Input["Upload / URL / Query Prefix\n(PDF, DOCX, EPUB, IPYNB, Code, Sheets, Image, Audio, arxiv:, wiki:, pubmed:, http://)"] --> Val["1. Format & Integrity Validation\nExtension check · 20MB cap · Pillow <=16MP · Audio magic bytes"]
     Val --> Extract["2. Multi-Format Extraction\nPyMuPDF + pypdf + Vision OCR · BeautifulSoup4 · LeetCode GraphQL"]
     Extract --> Guard["3. Safety Sanitization\nsanitize_untrusted_text() · redact_pii()"]
     Guard --> Chunk["4. AdaptiveChunker\n<2K chars: Sentence Window\n2K–20K: Semantic Recursive (900/150)\n>20K: Hierarchical Parent/Child (2000/400)"]
